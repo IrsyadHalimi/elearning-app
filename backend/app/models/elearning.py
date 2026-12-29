@@ -81,9 +81,14 @@ class Question(UUIDTimestampMixin, Base):
     assessment_id: Mapped[str] = mapped_column(String(36), ForeignKey("assessments.id", ondelete="CASCADE"), nullable=False, index=True)
     position: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
-    qtype: Mapped[str] = mapped_column(String(20), nullable=False)  # single | multiple | true_false
+    qtype: Mapped[str] = mapped_column(String(20), nullable=False)  # single | multiple | true_false | essay
     points: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     explanation: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    media_kind: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)  # image | video
+    media_path: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    media_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    media_mime: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    media_size: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
 
     assessment = relationship("Assessment", back_populates="questions")
     options = relationship(
@@ -140,6 +145,7 @@ class Attempt(UUIDTimestampMixin, Base):
     score_percent: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     passed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     timed_out: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    review_status: Mapped[str] = mapped_column(String(12), default="COMPLETE", server_default="COMPLETE", nullable=False)  # COMPLETE | PENDING
     question_order: Mapped[str] = mapped_column(Text, default="[]", nullable=False)  # JSON list of question ids
 
     assessment = relationship("Assessment")
@@ -154,3 +160,8 @@ class AttemptAnswer(UUIDTimestampMixin, Base):
     selected_option_ids: Mapped[str] = mapped_column(Text, default="[]", nullable=False)  # JSON list
     is_correct: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     points_earned: Mapped[float] = mapped_column(Float, default=0, nullable=False)
+    essay_text: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    review_status: Mapped[str] = mapped_column(String(12), default="GRADED", server_default="GRADED", nullable=False)  # GRADED | PENDING
+    feedback: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    graded_by: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    graded_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

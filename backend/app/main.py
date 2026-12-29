@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
+from app.db.migrate import add_missing_columns
 from app.db.session import Base, engine
 import app.models  # noqa: F401
 
@@ -16,6 +17,7 @@ settings = get_settings()
 async def lifespan(_: FastAPI):
     if settings.APP_ENV != "production":
         Base.metadata.create_all(bind=engine)
+    add_missing_columns(engine, Base.metadata)  # every environment: new columns on existing tables
     yield
 
 

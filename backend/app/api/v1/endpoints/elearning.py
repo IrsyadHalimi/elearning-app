@@ -15,13 +15,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status, Query
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.api.deps import get_current_user, get_user_permissions
+from sqlalchemy import func
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.models import (
@@ -78,6 +79,13 @@ def _can_author(db: Session, user: User, department_id: Optional[str]) -> bool:
     if perms & {"*", "elearning:manage_all"}:
         return True
     return "elearning:author" in perms and department_id is not None and department_id == user.department_id
+
+
+def _can_assess(perms: set, user: User, course: Course) -> bool:
+    """Assessors grade essay answers of their own division; e-learning admins grade everywhere."""
+    if perms & {"*", "elearning:manage_all"}:
+        return True
+    return "elearning:assess" in perms and (course.department_id is None or course.department_id == user.department_id)
 
 
 def _can_view(db: Session, user: User, course: Course) -> bool:
@@ -178,7 +186,7 @@ def _evaluate(course: Course, enr: Enrollment) -> dict:
 
     best: Dict[str, float] = {}
     for t in enr.attempts:
-        if t.submitted_at is not None:
+        if t.submitted_at is not None and t.review_status != "PENDING":
             best[t.assessment_id] = max(best.get(t.assessment_id, 0.0), t.score_percent or 0.0)
 
     missing: List[str] = []
@@ -217,6 +225,15 @@ def _evaluate(course: Course, enr: Enrollment) -> dict:
         "missing": missing,
         "materials_done": materials_done,
     }
+
+
+def _score_attempt(db: Session, t: Attempt, a: Assessment, course: Course) -> None:
+    """Score = points earned over all answers (objective + graded essays) / total points."""
+    total = sum(q.points for q in a.questions) or 1
+    earned = db.query(func.coalesce(func.sum(AttemptAnswer.points_earned), 0.0)).filter(AttemptAnswer.attempt_id == t.id).scalar()
+    t.score_percent = 0.0 if t.timed_out else round(float(earned) / total * 100, 1)
+    pass_mark = a.pass_score if a.pass_score is not None else course.pass_score
+    t.passed = t.score_percent >= pass_mark
 
 
 def _apply_result(db: Session, enr: Enrollment, course: Course) -> None:
@@ -260,6 +277,10 @@ def _question_out(q: Question, reveal: bool) -> dict:
         "qtype": q.qtype,
         "points": q.points,
         "explanation": q.explanation if reveal else None,
+        "media": (
+            {"kind": q.media_kind, "name": q.media_name, "size_bytes": q.media_size, "url": f"/elearning/questions/{q.id}/media"}
+            if q.media_path else None
+        ),
         "options": [
             {"id": o.id, "position": o.position, "text": o.text, **({"is_correct": o.is_correct} if reveal else {})}
             for o in q.options
@@ -435,17 +456,29 @@ class OptionIn(BaseModel):
 
 class QuestionPayload(BaseModel):
     text: str = Field(min_length=3, max_length=3000)
-    qtype: Literal["single", "multiple", "true_false"] = "single"
+    qtype: Literal["single", "multiple", "true_false", "essay"] = "single"
     points: int = Field(default=1, ge=1, le=100)
     explanation: str = Field(default="", max_length=3000)
-    options: List[OptionIn] = Field(min_length=2, max_length=10)
+    options: List[OptionIn] = Field(default_factory=list, max_length=10)
 
 
 class AttemptSubmit(BaseModel):
     answers: Dict[str, List[str]] = Field(default_factory=dict)  # question_id -> chosen option ids
+    essays: Dict[str, str] = Field(default_factory=dict)  # question_id -> written answer
+
+
+class GradePayload(BaseModel):
+    points: float = Field(ge=0, le=100)
+    feedback: str = Field(default="", max_length=3000)
 
 
 def _validate_question(p: QuestionPayload) -> None:
+    if p.qtype == "essay":
+        if p.options:
+            raise HTTPException(status_code=400, detail="Essay questions have no answer options.")
+        return
+    if len(p.options) < 2:
+        raise HTTPException(status_code=400, detail="Choice questions need at least two options.")
     correct = sum(1 for o in p.options if o.is_correct)
     if correct == 0:
         raise HTTPException(status_code=400, detail="Mark at least one option as correct.")
@@ -524,6 +557,7 @@ def my_access(user: User = Depends(get_current_user), db: Session = Depends(get_
         "can_learn": _can_learn(perms),
         "can_manage_all": bool(perms & {"*", "elearning:manage_all"}),
         "can_author": bool(perms & {"*", "elearning:manage_all", "elearning:author"}),
+        "can_assess": bool(perms & {"*", "elearning:manage_all", "elearning:assess"}),
         "department_id": user.department_id,
         "department_name": user.department.name if user.department else None,
     }
@@ -941,12 +975,24 @@ def submit_attempt(attempt_id: str, payload: AttemptSubmit, user: User = Depends
 
     by_id = {q.id: q for q in a.questions}
     order = [qid for qid in json.loads(t.question_order) if qid in by_id] or list(by_id)
-    total = sum(q.points for q in a.questions) or 1
     earned_total = 0.0
+    awaiting_review = False
     results = []
     reveal_mode = course.show_answers
     for qid in order:
         q = by_id[qid]
+        if q.qtype == "essay":
+            text = (payload.essays.get(qid) or "").strip()[:5000]
+            pending = bool(text) and not timed_out
+            awaiting_review = awaiting_review or pending
+            db.add(AttemptAnswer(
+                attempt_id=t.id, question_id=q.id, selected_option_ids="[]", is_correct=False, points_earned=0.0,
+                essay_text=text, review_status="PENDING" if pending else "GRADED",
+                feedback="" if text else "Tidak dijawab.",
+            ))
+            results.append({"question_id": q.id, "type": "essay", "awaiting_review": pending,
+                            "points_earned": None if pending else 0.0})
+            continue
         valid = {o.id for o in q.options}
         chosen = sorted({o for o in payload.answers.get(qid, []) if o in valid})
         correct = {o.id for o in q.options if o.is_correct}
@@ -954,17 +1000,22 @@ def submit_attempt(attempt_id: str, payload: AttemptSubmit, user: User = Depends
         earned = float(q.points) if ok else 0.0
         earned_total += earned
         db.add(AttemptAnswer(attempt_id=t.id, question_id=q.id, selected_option_ids=json.dumps(chosen),
-                             is_correct=ok, points_earned=earned))
-        results.append({"question_id": q.id, "correct": ok, "points_earned": earned, "selected": chosen})
+                             is_correct=ok, points_earned=earned, review_status="GRADED"))
+        results.append({"question_id": q.id, "type": q.qtype, "correct": ok, "points_earned": earned, "selected": chosen})
 
-    score = 0.0 if timed_out else round(earned_total / total * 100, 1)
-    pass_mark = a.pass_score if a.pass_score is not None else course.pass_score
-    t.score_percent = score
-    t.passed = score >= pass_mark
     t.timed_out = timed_out
     t.submitted_at = now
+    t.review_status = "PENDING" if awaiting_review else "COMPLETE"
+    db.flush()
+    if awaiting_review:
+        t.score_percent, t.passed = None, False
+    else:
+        _score_attempt(db, t, a, course)
     enr_id = t.enrollment_id
     enrollment = _finish(db, enr_id)
+    t = db.query(Attempt).filter(Attempt.id == t.id).one()
+    score = t.score_percent
+    pass_mark = a.pass_score if a.pass_score is not None else course.pass_score
 
     reveal = reveal_mode == "after_attempt" or (reveal_mode == "after_pass" and t.passed)
     if reveal:
@@ -976,10 +1027,147 @@ def submit_attempt(attempt_id: str, payload: AttemptSubmit, user: User = Depends
         "attempt_id": t.id,
         "score_percent": score,
         "passed": t.passed,
+        "pending_review": awaiting_review,
         "timed_out": timed_out,
         "pass_score": pass_mark,
         "results": results,
         "enrollment": _enrollment_out(enrollment),
+    }
+
+
+# ─── QUESTION MEDIA ──────────────────────────────────────────────────────────
+
+@router.post("/questions/{question_id}/media", status_code=status.HTTP_201_CREATED)
+async def upload_question_media(
+    question_id: str,
+    kind: Literal["image", "video"] = Form(...),
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    q = db.query(Question).filter(Question.id == question_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Question not found.")
+    _require_author(db, user, q.assessment.course.department_id)
+    rel, name, mime, size = await _save_upload(q.assessment.course_id, kind, file)
+    _delete_stored_file(q.media_path)
+    q.media_kind, q.media_path, q.media_name, q.media_mime, q.media_size = kind, rel, name, mime, size
+    db.commit()
+    return _question_out(q, reveal=True)
+
+
+@router.delete("/questions/{question_id}/media")
+def delete_question_media(question_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    q = db.query(Question).filter(Question.id == question_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Question not found.")
+    _require_author(db, user, q.assessment.course.department_id)
+    _delete_stored_file(q.media_path)
+    q.media_kind = q.media_path = q.media_name = q.media_mime = None
+    q.media_size = 0
+    db.commit()
+    return _question_out(q, reveal=True)
+
+
+@router.get("/questions/{question_id}/media")
+def question_media(question_id: str, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    q = db.query(Question).filter(Question.id == question_id).first()
+    if not q or not q.media_path:
+        raise HTTPException(status_code=404, detail="File not found.")
+    _require_view(db, user, q.assessment.course)
+    path = (UPLOAD_ROOT / q.media_path).resolve()
+    if UPLOAD_ROOT not in path.parents or not path.is_file():
+        raise HTTPException(status_code=404, detail="File not found.")
+    return _stream_file(request, path, q.media_mime or "application/octet-stream")
+
+
+# ─── ASSESSMENT (essay grading) ──────────────────────────────────────────────
+
+@router.get("/assessor/queue")
+def assessor_queue(
+    status_filter: Literal["PENDING", "GRADED"] = Query(default="PENDING", alias="status"),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    perms = _perms(db, user)
+    if not perms & {"*", "elearning:manage_all", "elearning:assess"}:
+        raise HTTPException(status_code=403, detail="Only assessors can open the grading queue.")
+    rows = (
+        db.query(AttemptAnswer, Attempt, Enrollment, Course, Assessment, Question, User)
+        .join(Attempt, Attempt.id == AttemptAnswer.attempt_id)
+        .join(Enrollment, Enrollment.id == Attempt.enrollment_id)
+        .join(Course, Course.id == Enrollment.course_id)
+        .join(Assessment, Assessment.id == Attempt.assessment_id)
+        .join(Question, Question.id == AttemptAnswer.question_id)
+        .join(User, User.id == Enrollment.user_id)
+        .filter(AttemptAnswer.review_status == status_filter, AttemptAnswer.essay_text != "")
+        .order_by(Attempt.submitted_at.desc())
+        .limit(300)
+        .all()
+    )
+    items = []
+    for ans, t, enr, course, a, q, learner in rows:
+        if learner.id == user.id or not _can_assess(perms, user, course):
+            continue
+        items.append({
+            "answer_id": ans.id,
+            "attempt_id": t.id,
+            "course_title": course.title,
+            "assessment_title": a.title,
+            "question_text": q.text,
+            "max_points": q.points,
+            "essay_text": ans.essay_text,
+            "learner_name": learner.full_name,
+            "employee_code": learner.employee_code,
+            "department_name": learner.department.name if learner.department else None,
+            "submitted_at": t.submitted_at,
+            "review_status": ans.review_status,
+            "points_earned": ans.points_earned,
+            "feedback": ans.feedback,
+        })
+    return {"items": items}
+
+
+@router.post("/answers/{answer_id}/grade")
+def grade_answer(answer_id: str, payload: GradePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ans = db.query(AttemptAnswer).filter(AttemptAnswer.id == answer_id).first()
+    if not ans:
+        raise HTTPException(status_code=404, detail="Answer not found.")
+    t = db.query(Attempt).filter(Attempt.id == ans.attempt_id).one()
+    enr = db.query(Enrollment).filter(Enrollment.id == t.enrollment_id).one()
+    a = _load_assessment(db, t.assessment_id)
+    course = _load_course(db, a.course_id)
+    if not _can_assess(_perms(db, user), user, course):
+        raise HTTPException(status_code=403, detail="You are not an assessor for this course.")
+    if enr.user_id == user.id:
+        raise HTTPException(status_code=403, detail="You cannot grade your own answer.")
+    if ans.review_status != "PENDING":
+        raise HTTPException(status_code=409, detail="This answer is not waiting for review.")
+    q = db.query(Question).filter(Question.id == ans.question_id).one()
+    if payload.points > q.points:
+        raise HTTPException(status_code=400, detail=f"The maximum for this question is {q.points} points.")
+
+    ans.points_earned = float(payload.points)
+    ans.review_status = "GRADED"
+    ans.feedback = payload.feedback.strip()
+    ans.graded_by = user.id
+    ans.graded_at = _now()
+    db.flush()
+
+    left = db.query(AttemptAnswer).filter(AttemptAnswer.attempt_id == t.id, AttemptAnswer.review_status == "PENDING").count()
+    if left == 0:
+        t.review_status = "COMPLETE"
+        _score_attempt(db, t, a, course)
+        db.flush()
+        _finish(db, enr.id)  # commits, and updates the enrolment result
+    else:
+        db.commit()
+    return {
+        "answer_id": ans.id,
+        "points_earned": ans.points_earned,
+        "attempt_review_status": t.review_status,
+        "score_percent": t.score_percent,
+        "pending_left": left,
     }
 
 

@@ -23,6 +23,7 @@ PERMISSIONS = [
     ("elearning:author", "Department admin: create and edit courses of own department"),
     ("elearning:manage_all", "E-learning administrator: manage courses of every department"),
     ("elearning:review", "View learner progress and reports"),
+    ("elearning:assess", "Assessor: grade essay answers of learners in own division"),
     ("rbac:manage", "Manage users, passwords, dynamic roles & permissions"),
 ]
 
@@ -30,6 +31,7 @@ ROLES = {
     "ADMIN": ("System Administrator", ["*"]),
     "ELEARNING_ADMIN": ("E-Learning Administrator", ["elearning:manage_all", "elearning:review", "elearning:learn"]),
     "DEPT_ADMIN": ("Department Training Admin", ["elearning:author", "elearning:review", "elearning:learn"]),
+    "ASSESSOR": ("Assessor", ["elearning:assess", "elearning:learn"]),
     "LEARNER": ("Learner", ["elearning:learn"]),
 }
 
@@ -42,6 +44,7 @@ USERS = [
     ("EMP-0004", "Training Admin HSE", "hse.admin@mining.co.id", "HSE", ["DEPT_ADMIN"]),
     ("EMP-0005", "Mechanic Learner", "mechanic@mining.co.id", "MEKANIK", ["LEARNER"]),
     ("EMP-0006", "Operator Learner", "employee@mining.co.id", "OPS", ["LEARNER"]),
+    ("EMP-0007", "Mechanic Assessor", "assessor@mining.co.id", "MEKANIK", ["ASSESSOR"]),
 ]
 
 
@@ -54,11 +57,39 @@ def _question(db, assessment, position, text, qtype, options, points=1, explanat
         db.add(QuestionOption(question_id=q.id, position=i, text=opt, is_correct=correct))
 
 
+def _ensure_assessor(db) -> None:
+    """Idempotent: creates the assessor permission, role and demo user if they are missing."""
+    perm = db.query(Permission).filter(Permission.code == "elearning:assess").first()
+    if not perm:
+        perm = Permission(code="elearning:assess", description=dict(PERMISSIONS)["elearning:assess"])
+        db.add(perm)
+        db.flush()
+    role = db.query(Role).filter(Role.code == "ASSESSOR").first()
+    if not role:
+        role = Role(code="ASSESSOR", name="Assessor", description="Assessor", is_system=True)
+        db.add(role)
+        db.flush()
+        for code in ("elearning:assess", "elearning:learn"):
+            p = db.query(Permission).filter(Permission.code == code).one()
+            db.add(RolePermission(role_id=role.id, permission_id=p.id))
+    if not db.query(User).filter(User.email == "assessor@mining.co.id").first():
+        site = db.query(Site).first()
+        dept = db.query(Department).filter(Department.code == "MEKANIK").first()
+        u = User(employee_code="EMP-0007", full_name="Mechanic Assessor", email="assessor@mining.co.id",
+                 password_hash=hash_password("password123"), site_id=site.id if site else None,
+                 department_id=dept.id if dept else None, is_active=True)
+        db.add(u)
+        db.flush()
+        db.add(UserRole(user_id=u.id, role_id=role.id))
+
+
 def run() -> None:
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
         if db.query(Role).count():
+            _ensure_assessor(db)  # add the assessor role to databases seeded before it existed
+            db.commit()
             print("Seed skipped: data already exists.")
             return
 
